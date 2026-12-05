@@ -77,6 +77,7 @@ class AozoraOutput(OutputFormatPlugin):
     }
 
     def convert(self, oeb_book, output_path, input_plugin, opts, log):
+        import os
         from calibre_plugins.aozora_output.converter import (
             AozoraConverter,
             AozoraOptions,
@@ -95,18 +96,22 @@ class AozoraOutput(OutputFormatPlugin):
         )
 
         log.info(
-            "Converting to Aozora Bunko format (encoding=%s, newline=%s)...",
+            "Converting to Aozora Bunko archive (.aozora, encoding=%s, newline=%s)...",
             options.encoding,
             options.newline,
         )
         converter = AozoraConverter(options)
-        text = converter.convert_oeb(oeb_book)
-        encoded = converter.encode_text(text)
+        package = converter.convert_oeb_package(oeb_book)
 
-        if hasattr(output_path, "write"):
-            output_path.write(encoded)
+        if isinstance(output_path, (str, os.PathLike)):
+            stem = os.path.splitext(os.path.basename(os.fspath(output_path)))[0]
+            txt_filename = f"{stem}.txt" if stem else "book.txt"
         else:
-            with open(output_path, "wb") as f:
-                f.write(encoded)
+            txt_filename = "book.txt"
 
-        log.info("Aozora Bunko conversion completed.")
+        converter.write_aozora_archive(package, output_path, txt_filename=txt_filename)
+        log.info(
+            "Aozora Bunko archive written (%s + %d images).",
+            txt_filename,
+            len(package.images),
+        )

@@ -89,8 +89,44 @@ class TestAozoraConverter(unittest.TestCase):
         )
         conv = AozoraConverter(AozoraOptions(newline="lf"))
         result = conv.convert_html_string(html)
-        self.assertIn("［＃挿絵テスト（fig01.jpg）入る］", result)
+        self.assertIn("［＃挿絵テスト（image/fig01.jpeg）入る］", result)
         self.assertIn("［＃ここから２字下げ］\n引用文です。\n［＃ここで字下げ終わり］", result)
+
+    def test_aozora_archive_package_with_images(self) -> None:
+        import io
+        import zipfile
+
+        fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF"
+        img_item = SimpleNamespace(
+            href="images/cover.jpg",
+            media_type="image/jpeg",
+            data=fake_jpeg,
+        )
+        ch1 = SimpleNamespace(
+            href="text/ch1.xhtml",
+            data=ET.fromstring(
+                '<html><body><p>本文</p><img src="../images/cover.jpg" alt="表紙"/></body></html>'
+            ),
+        )
+        book = SimpleNamespace(
+            metadata=SimpleNamespace(title=["テスト本"], creator=["著者"]),
+            spine=[ch1],
+            manifest=[img_item],
+        )
+        conv = AozoraConverter(AozoraOptions(newline="lf"))
+        pkg = conv.convert_oeb_package(book)
+        self.assertIn("［＃表紙（image/cover.jpeg）入る］", pkg.text)
+        self.assertIn("image/cover.jpeg", pkg.images)
+        self.assertEqual(pkg.images["image/cover.jpeg"], fake_jpeg)
+
+        buf = io.BytesIO()
+        conv.write_aozora_archive(pkg, buf, txt_filename="sample.txt")
+        buf.seek(0)
+        with zipfile.ZipFile(buf, "r") as zf:
+            names = sorted(zf.namelist())
+            self.assertEqual(names, ["image/cover.jpeg", "sample.txt"])
+            self.assertIn("［＃表紙（image/cover.jpeg）入る］", zf.read("sample.txt").decode("utf-8"))
+            self.assertEqual(zf.read("image/cover.jpeg"), fake_jpeg)
 
     def test_bouten_and_bold(self) -> None:
         html = (

@@ -13,7 +13,7 @@
 
 # 📦 Overview
 📦:=Calibre custom plugins repo.
-📁⇒🔌(ebook→青空文庫TXT); 🛠:📁→🗜; 🧪:unit-test(📁/converter.py, stdlib-only, ¬calibre-req).
+📁⇒🔌(ebook→`.aozora`=ZIP[lvl=9]{`<stem>.txt`, `image/*.jpeg`}); 🛠:📁→🗜; 🧪:unit-test(📁/converter.py, stdlib-only, ¬calibre-req).
 
 # 🧭 Docs
 LLM-spec⇒📘; Human-guide⇒📙.

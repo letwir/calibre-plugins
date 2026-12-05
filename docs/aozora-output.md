@@ -1,6 +1,20 @@
 # Aozora Bunko Output プラグイン詳細ガイド
 
-Calibre の変換出力フォーマットとして **青空文庫形式テキスト (`.aozora`)** を追加する `OutputFormatPlugin` です。
+Calibre の変換出力フォーマットとして **青空文庫アーカイブ (`.aozora`)** を追加する `OutputFormatPlugin` です。
+
+## `.aozora` ファイル形式
+
+`.aozora` は **最高圧縮（DEFLATE level 9）の `.zip` ファイルを `.aozora` にリネームしたもの** で、以下の構成を持ちます。
+
+```text
+book.aozora (ZIP, compresslevel=9)
+├── book.txt              # 青空文庫形式テキスト
+└── image/
+    ├── fig01.jpeg        # 挿絵画像（JPEG へ統一）
+    └── ...
+```
+
+テキスト内の挿絵注記はアーカイブ内の相対パス `image/<name>.jpeg` に対応します。
 
 ## 主な対応記法
 
@@ -11,7 +25,7 @@ Calibre の変換出力フォーマットとして **青空文庫形式テキス
 | `<h1>` / `<h2>` / `<h3>`〜`<h6>` | `［＃大見出し］` / `［＃中見出し］` / `［＃小見出し］` |
 | 章（spine）区切り | `［＃改ページ］` |
 | `<hr>` | `［＃区切り線］` |
-| `<img>` / `<svg><image>` | `［＃挿絵（ファイル名）入る］`（`alt` がある場合は `［＃alt（ファイル名）入る］`） |
+| `<img>` / `<svg><image>` | `［＃挿絵（image/ファイル名.jpeg）入る］`（`alt` がある場合は `［＃alt（image/ファイル名.jpeg）入る］`） |
 | `<blockquote>` | `［＃ここから２字下げ］`〜`［＃ここで字下げ終わり］` |
 | 傍点クラス・`text-emphasis` | `［＃傍点］`〜`［＃傍点終わり］` |
 | `<strong>` / `<b>`（オプション有効時） | `［＃太字］`〜`［＃太字終わり］` |

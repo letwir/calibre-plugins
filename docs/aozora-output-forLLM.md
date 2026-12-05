@@ -27,14 +27,15 @@ name="Aozora Bunko Output" | file_type="aozora"(¬conflict:txt) | commit_name="a
 ✨btn=`bouten_notes:True`
 
 # 🔄 Engine (⚙)
-• `convert_oeb(oeb_book)→str`: [🏷hdr⇒title+creator+`---`] + spine-walk + (📃pb⇒`［＃改ページ］`)
+• `convert_oeb_package(oeb_book)→AozoraPackage(text, images)`: [🏷hdr⇒title+creator+`---`] + spine-walk + (📃pb⇒`［＃改ページ］`) + manifest-images→`image/<stem>.jpeg`(JPEG pass-through ∨ Pillow→RGB JPEG q=90)
+• `write_aozora_archive(pkg, out, txt_filename)`: ZIP(DEFLATE, compresslevel=9) renamed `.aozora` containing `{<stem>.txt, image/*.jpeg}`
 • `convert_html_string(html)→str`: standalone XHTML/HTML entry(for 🧪)
 • `encode_text(text)→bytes`: {shift_jis,sjis,cp932}→cp932(errors="replace"); else 📝enc(errors="replace")
 
 # 📐 Transform Rules
 💎ruby(`<ruby>/<rb>/<rt>/<rp>`): drop `<rp>`; insert `｜` iff (📏bar ∨ ¬kanji-only(base) ∨ ends-kanji(prev))⇒`[｜]base《rt》`
 📰head: `h1`→`［＃大見出し］` | `h2`→`［＃中見出し］` | `h3..h6`→`［＃小見出し］`
-🖼media: `<img>`/`<svg><image>`→`［＃{alt|挿絵}（basename）入る］`
+🖼media: `<img>`/`<svg><image>`→`［＃{alt|挿絵}（image/<stem>.jpeg）入る］`
 💬quote: `<blockquote>`→`［＃ここから２字下げ］...［＃ここで字下げ終わり］`
 ✨em: class∈{bouten,sesame,em-dot,em-sesame,kenten} ∨ style∋`text-emphasis`⇒`［＃傍点］...［＃傍点終わり］`; 💪bld∧(`strong`|`b`)⇒`［＃太字］...［＃太字終わり］`
 ➖hr: `<hr>`→`［＃区切り線］`

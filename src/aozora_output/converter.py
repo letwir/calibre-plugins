@@ -1,11 +1,15 @@
-"""Core HTML/XHTML to Aozora Bunko format text converter."""
+"""Core HTML/XHTML to Aozora Bunko format text converter and .aozora archive packager."""
 
 from __future__ import annotations
 
+import io
 import os
+import posixpath
 import re
-from dataclasses import dataclass
-from typing import Iterable, Optional
+import zipfile
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 
 
@@ -67,6 +71,14 @@ class AozoraOptions:
     bouten_notes: bool = True
 
 
+@dataclass
+class AozoraPackage:
+    """Converted Aozora text and its accompanying image/*.jpeg assets."""
+
+    text: str
+    images: Dict[str, bytes] = field(default_factory=dict)  # "image/<name>.jpeg" -> jpeg bytes
+
+
 def _local_name(tag: object) -> str:
     """Return lowercase local XML/HTML tag name, stripping any namespace."""
     if not isinstance(tag, str):
@@ -118,27 +130,115 @@ def _has_bouten_class(elem: object) -> bool:
     return False
 
 
+def _sanitize_image_stem(href: str) -> str:
+    """Extract a safe filename stem from an image href."""
+    clean = unquote(href.split("#", 1)[0].split("?", 1)[0])
+    base = posixpath.basename(clean.replace("\\", "/"))
+    stem, _ = os.path.splitext(base)
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", stem).strip("._")
+    return stem or "image"
+
+
+def _to_jpeg_bytes(data: bytes, media_type: str = "") -> bytes:
+    """Ensure image bytes are JPEG. Passes through existing JPEGs without re-encoding."""
+    mt = (media_type or "").lower()
+    if mt in ("image/jpeg", "image/jpg") or data.startswith(b"\xff\xd8\xff"):
+        return data
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as img:
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                bg = Image.new("RGB", img.size, (255, 255, 255))
+                alpha_img = img.convert("RGBA")
+                bg.paste(alpha_img, mask=alpha_img.split()[-1])
+                rgb = bg
+            else:
+                rgb = img.convert("RGB")
+            out = io.BytesIO()
+            rgb.save(out, format="JPEG", quality=90)
+            return out.getvalue()
+    except Exception:
+        # Fallback: return original bytes if Pillow is unavailable or image cannot be decoded
+        return data
+
+
+class _ImageRegistry:
+    """Maps OEB image hrefs to unique archive paths under image/*.jpeg."""
+
+    def __init__(self, oeb_book: Optional[object] = None) -> None:
+        self._href_to_item: Dict[str, object] = {}
+        self._basename_to_item: Dict[str, object] = {}
+        self._resolved_to_relpath: Dict[str, str] = {}
+        self._used_relpaths: set[str] = set()
+        self.images: Dict[str, bytes] = {}
+
+        if oeb_book is not None:
+            manifest = getattr(oeb_book, "manifest", None)
+            if manifest is not None:
+                for item in manifest:
+                    href = getattr(item, "href", None)
+                    if not href:
+                        continue
+                    norm = posixpath.normpath(unquote(href).replace("\\", "/"))
+                    self._href_to_item[norm] = item
+                    self._basename_to_item.setdefault(posixpath.basename(norm), item)
+
+    def register(self, src: str, base_href: str = "") -> str:
+        """Register an image reference and return its archive path `image/<name>.jpeg`."""
+        clean_src = unquote(src.split("#", 1)[0].split("?", 1)[0]).replace("\\", "/")
+        if base_href:
+            base_dir = posixpath.dirname(unquote(base_href).replace("\\", "/"))
+            resolved = posixpath.normpath(posixpath.join(base_dir, clean_src)) if base_dir else posixpath.normpath(clean_src)
+        else:
+            resolved = posixpath.normpath(clean_src)
+
+        if resolved in self._resolved_to_relpath:
+            return self._resolved_to_relpath[resolved]
+
+        stem = _sanitize_image_stem(resolved)
+        relpath = f"image/{stem}.jpeg"
+        idx = 2
+        while relpath in self._used_relpaths:
+            relpath = f"image/{stem}_{idx}.jpeg"
+            idx += 1
+
+        self._used_relpaths.add(relpath)
+        self._resolved_to_relpath[resolved] = relpath
+
+        item = self._href_to_item.get(resolved) or self._basename_to_item.get(posixpath.basename(resolved))
+        if item is not None:
+            raw = getattr(item, "data", None)
+            if isinstance(raw, (bytes, bytearray)):
+                media_type = getattr(item, "media_type", "") or ""
+                self.images[relpath] = _to_jpeg_bytes(bytes(raw), media_type)
+
+        return relpath
+
+
 class AozoraConverter:
     """Converts XHTML/HTML element trees (such as Calibre OEB spine items) to Aozora Bunko text."""
 
     def __init__(self, options: Optional[AozoraOptions] = None) -> None:
         self.options = options or AozoraOptions()
 
-    def convert_oeb(self, oeb_book: object) -> str:
-        """Convert a Calibre OEBBook instance to an Aozora Bunko formatted string."""
-        parts: list[str] = []
+    def convert_oeb_package(self, oeb_book: object) -> AozoraPackage:
+        """Convert a Calibre OEBBook instance to an AozoraPackage (.txt + image/*.jpeg)."""
+        registry = _ImageRegistry(oeb_book)
+        parts: List[str] = []
 
         if self.options.include_header:
             header = self._build_header(oeb_book)
             if header:
                 parts.append(header)
 
-        chapter_texts: list[str] = []
+        chapter_texts: List[str] = []
         for item in oeb_book.spine:
             data = item.data
             if data is None:
                 continue
-            text = self.convert_element(data)
+            item_href = getattr(item, "href", "") or ""
+            text = self.convert_element(data, image_registry=registry, base_href=item_href)
             if text.strip():
                 chapter_texts.append(text.strip())
 
@@ -147,31 +247,58 @@ class AozoraConverter:
             parts.append(separator.join(chapter_texts))
 
         result = "\n\n".join(parts).strip() + "\n"
-        return self._apply_newlines(result)
+        return AozoraPackage(
+            text=self._apply_newlines(result),
+            images=registry.images,
+        )
+
+    def convert_oeb(self, oeb_book: object) -> str:
+        """Convert a Calibre OEBBook instance to an Aozora Bunko formatted string."""
+        return self.convert_oeb_package(oeb_book).text
 
     def convert_html_string(self, html_str: str) -> str:
         """Convert a raw XHTML/HTML string to Aozora Bunko text (useful for testing)."""
         try:
             root = ET.fromstring(html_str)
         except ET.ParseError:
-            # Wrap fragment if needed
             root = ET.fromstring(f"<div>{html_str}</div>")
         text = self.convert_element(root).strip()
         if text:
             text += "\n"
         return self._apply_newlines(text)
 
-    def convert_element(self, root: object) -> str:
+    def convert_element(
+        self,
+        root: object,
+        image_registry: Optional[_ImageRegistry] = None,
+        base_href: str = "",
+    ) -> str:
         """Convert an ElementTree / lxml element (e.g. <html> or <body>) to Aozora text."""
+        reg = image_registry if image_registry is not None else _ImageRegistry()
         body = self._find_body(root)
         target = body if body is not None else root
-        buf: list[str] = []
-        self._walk(target, buf)
+        buf: List[str] = []
+        self._walk(target, buf, reg, base_href)
         raw = "".join(buf)
         return self._cleanup_text(raw)
 
+    def write_aozora_archive(
+        self,
+        package: AozoraPackage,
+        output_path: object,
+        txt_filename: str = "book.txt",
+    ) -> None:
+        """Write an AozoraPackage as a max-compressed .aozora ZIP archive containing <txt_filename> and image/*.jpeg."""
+        encoded_txt = self.encode_text(package.text)
+        with zipfile.ZipFile(
+            output_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+        ) as zf:
+            zf.writestr(txt_filename, encoded_txt)
+            for relpath, img_bytes in sorted(package.images.items()):
+                zf.writestr(relpath, img_bytes)
+
     def _build_header(self, oeb_book: object) -> str:
-        lines: list[str] = []
+        lines: List[str] = []
         metadata = getattr(oeb_book, "metadata", None)
         if metadata is not None:
             titles = getattr(metadata, "title", None)
@@ -200,13 +327,19 @@ class AozoraConverter:
                 return child
         return None
 
-    def _last_char_context(self, buf: list[str]) -> str:
+    def _last_char_context(self, buf: List[str]) -> str:
         for chunk in reversed(buf):
             if chunk:
                 return chunk
         return ""
 
-    def _walk(self, elem: object, buf: list[str]) -> None:
+    def _walk(
+        self,
+        elem: object,
+        buf: List[str],
+        reg: _ImageRegistry,
+        base_href: str,
+    ) -> None:
         tag = _local_name(getattr(elem, "tag", ""))
         if not tag or tag in _SKIP_TAGS:
             return
@@ -220,40 +353,40 @@ class AozoraConverter:
             return
 
         if tag == "ruby":
-            self._handle_ruby(elem, buf)
+            self._handle_ruby(elem, buf, reg, base_href)
             return
 
         if tag == "img":
-            self._handle_image(elem, buf)
+            self._handle_image(elem, buf, reg, base_href)
             return
 
         if tag == "svg":
-            self._handle_svg(elem, buf)
+            self._handle_svg(elem, buf, reg, base_href)
             return
 
         if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            self._handle_heading(tag, elem, buf)
+            self._handle_heading(tag, elem, buf, reg, base_href)
             return
 
         if tag == "blockquote":
-            self._handle_blockquote(elem, buf)
+            self._handle_blockquote(elem, buf, reg, base_href)
             return
 
         if tag == "li":
             buf.append("\n・")
-            self._walk_children(elem, buf)
+            self._walk_children(elem, buf, reg, base_href)
             buf.append("\n")
             return
 
         # Inline emphasis / bouten / bold
         if self.options.bouten_notes and _has_bouten_class(elem):
-            inner = self._render_children(elem).strip()
+            inner = self._render_children(elem, reg, base_href).strip()
             if inner:
                 buf.append(f"［＃傍点］{inner}［＃傍点終わり］")
             return
 
         if self.options.bold_notes and tag in ("strong", "b"):
-            inner = self._render_children(elem).strip()
+            inner = self._render_children(elem, reg, base_href).strip()
             if inner:
                 buf.append(f"［＃太字］{inner}［＃太字終わり］")
             return
@@ -262,28 +395,45 @@ class AozoraConverter:
         if is_block:
             buf.append("\n")
 
-        self._walk_children(elem, buf)
+        self._walk_children(elem, buf, reg, base_href)
 
         if is_block:
             buf.append("\n")
 
-    def _walk_children(self, elem: object, buf: list[str]) -> None:
+    def _walk_children(
+        self,
+        elem: object,
+        buf: List[str],
+        reg: _ImageRegistry,
+        base_href: str,
+    ) -> None:
         if getattr(elem, "text", None):
             buf.append(_normalize_inline_ws(elem.text))
         for child in elem:
-            self._walk(child, buf)
+            self._walk(child, buf, reg, base_href)
             if getattr(child, "tail", None):
                 buf.append(_normalize_inline_ws(child.tail))
 
-    def _render_children(self, elem: object) -> str:
-        sub: list[str] = []
-        self._walk_children(elem, sub)
+    def _render_children(
+        self,
+        elem: object,
+        reg: _ImageRegistry,
+        base_href: str,
+    ) -> str:
+        sub: List[str] = []
+        self._walk_children(elem, sub, reg, base_href)
         return "".join(sub)
 
-    def _handle_ruby(self, elem: object, buf: list[str]) -> None:
+    def _handle_ruby(
+        self,
+        elem: object,
+        buf: List[str],
+        reg: _ImageRegistry,
+        base_href: str,
+    ) -> None:
         """Handle <ruby> with either <rb>/<rt> pairs or direct text + <rt>."""
-        pairs: list[tuple[str, str]] = []
-        current_base: list[str] = []
+        pairs: List[Tuple[str, str]] = []
+        current_base: List[str] = []
 
         if getattr(elem, "text", None):
             current_base.append(_normalize_inline_ws(elem.text))
@@ -291,17 +441,16 @@ class AozoraConverter:
         for child in elem:
             ctag = _local_name(getattr(child, "tag", ""))
             if ctag == "rp":
-                # Skip fallback parentheses
                 pass
             elif ctag == "rb":
-                current_base.append(self._render_children(child))
+                current_base.append(self._render_children(child, reg, base_href))
             elif ctag == "rt":
-                rt_text = self._render_children(child)
+                rt_text = self._render_children(child, reg, base_href)
                 base_text = "".join(current_base)
                 pairs.append((base_text, rt_text))
                 current_base = []
             else:
-                current_base.append(self._render_children(child))
+                current_base.append(self._render_children(child, reg, base_href))
 
             if getattr(child, "tail", None):
                 current_base.append(_normalize_inline_ws(child.tail))
@@ -319,8 +468,15 @@ class AozoraConverter:
             if formatted:
                 buf.append(formatted)
 
-    def _handle_heading(self, tag: str, elem: object, buf: list[str]) -> None:
-        text = self._render_children(elem).strip()
+    def _handle_heading(
+        self,
+        tag: str,
+        elem: object,
+        buf: List[str],
+        reg: _ImageRegistry,
+        base_href: str,
+    ) -> None:
+        text = self._render_children(elem, reg, base_href).strip()
         if not text:
             return
         if self.options.heading_notes:
@@ -334,26 +490,44 @@ class AozoraConverter:
         else:
             buf.append(f"\n\n{text}\n\n")
 
-    def _handle_blockquote(self, elem: object, buf: list[str]) -> None:
-        inner = self._cleanup_text(self._render_children(elem))
+    def _handle_blockquote(
+        self,
+        elem: object,
+        buf: List[str],
+        reg: _ImageRegistry,
+        base_href: str,
+    ) -> None:
+        inner = self._cleanup_text(self._render_children(elem, reg, base_href))
         if not inner:
             return
         buf.append(f"\n\n［＃ここから２字下げ］\n{inner}\n［＃ここで字下げ終わり］\n\n")
 
-    def _handle_image(self, elem: object, buf: list[str]) -> None:
+    def _handle_image(
+        self,
+        elem: object,
+        buf: List[str],
+        reg: _ImageRegistry,
+        base_href: str,
+    ) -> None:
         if not self.options.include_images:
             return
         src = elem.get("src") or ""
         alt = (elem.get("alt") or "").strip()
-        filename = os.path.basename(src) if src else ""
-        if alt and filename:
-            buf.append(f"\n［＃{alt}（{filename}）入る］\n")
-        elif filename:
-            buf.append(f"\n［＃挿絵（{filename}）入る］\n")
+        relpath = reg.register(src, base_href) if src else ""
+        if alt and relpath:
+            buf.append(f"\n［＃{alt}（{relpath}）入る］\n")
+        elif relpath:
+            buf.append(f"\n［＃挿絵（{relpath}）入る］\n")
         elif alt:
             buf.append(f"\n［＃{alt}］\n")
 
-    def _handle_svg(self, elem: object, buf: list[str]) -> None:
+    def _handle_svg(
+        self,
+        elem: object,
+        buf: List[str],
+        reg: _ImageRegistry,
+        base_href: str,
+    ) -> None:
         if not self.options.include_images:
             return
         for child in elem.iter():
@@ -363,22 +537,20 @@ class AozoraConverter:
                     or child.get("href")
                     or ""
                 )
-                filename = os.path.basename(href) if href else ""
-                if filename:
-                    buf.append(f"\n［＃挿絵（{filename}）入る］\n")
+                if href:
+                    relpath = reg.register(href, base_href)
+                    buf.append(f"\n［＃挿絵（{relpath}）入る］\n")
 
     def _cleanup_text(self, text: str) -> str:
         """Normalize line endings and strip redundant spaces around newlines."""
         lines = text.split("\n")
-        cleaned: list[str] = []
+        cleaned: List[str] = []
         for line in lines:
-            # Strip trailing ASCII whitespace, preserve leading full-width space (　)
             line = re.sub(r"[ \t]+$", "", line)
             line = re.sub(r"^[ \t]+", "", line)
             cleaned.append(line)
 
         joined = "\n".join(cleaned)
-        # Collapse 3+ consecutive newlines to 2
         joined = re.sub(r"\n{3,}", "\n\n", joined)
         return joined.strip()
 
@@ -394,7 +566,5 @@ class AozoraConverter:
         """Encode converted text using the configured encoding."""
         enc = self.options.encoding.lower()
         if enc in ("shift_jis", "sjis", "cp932"):
-            # cp932 is Windows Shift_JIS superset, standard for Japanese Aozora tools
-            target_enc = "cp932" if enc in ("shift_jis", "sjis", "cp932") else enc
-            return text.encode(target_enc, errors="replace")
+            return text.encode("cp932", errors="replace")
         return text.encode(enc, errors="replace")
