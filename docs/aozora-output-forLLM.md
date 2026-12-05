@@ -1,37 +1,45 @@
-# aozora_output Technical Reference (for LLM)
+@meta=text/POLYGLYPH×SIGMA/1
+@scope=calibre-plugins/docs/aozora-output-forLLM
+@codec=inline-emoji-vars
 
-## Plugin Metadata
-- Class: `AozoraOutput(OutputFormatPlugin)` in `src/aozora_output/__init__.py`
-- `name`: `"Aozora Bunko Output"`
-- `file_type`: `"aozora"` (does not conflict with built-in `txt` output plugin)
-- `commit_name`: `"aozora_output"`
-- `minimum_calibre_version`: `(5, 0, 0)` (verified on Calibre 9.19.0 / Python 3.14)
-- Multi-file import marker: `src/aozora_output/plugin-import-name-aozora_output.txt` (imported as `calibre_plugins.aozora_output`)
+🔌=AozoraOutput(OutputFormatPlugin)
+📄=src/aozora_output/__init__.py
+⚙=src/aozora_output/converter.py
+🏷=src/aozora_output/plugin-import-name-aozora_output.txt
+🗜=build/aozora_output.zip
+🧪=tests/test_converter.py
+🔤=AozoraOptions
+🔄=AozoraConverter
 
-## Core Engine (`src/aozora_output/converter.py`)
-- `AozoraOptions` (dataclass):
-  - `encoding: str = "utf-8"` (`utf-8`, `utf-8-sig`, `cp932`, `shift_jis`)
-  - `newline: str = "system"` (`system`, `crlf`, `lf`)
-  - `include_header: bool = True`
-  - `heading_notes: bool = True`
-  - `page_break: bool = True`
-  - `include_images: bool = True`
-  - `always_ruby_bar: bool = False`
-  - `bold_notes: bool = False`
-  - `bouten_notes: bool = True`
-- `AozoraConverter`:
-  - `convert_oeb(oeb_book) -> str`: iterates `oeb_book.spine`, builds optional metadata header, joins chapters with `［＃改ページ］` if `page_break=True`.
-  - `convert_html_string(html_str) -> str`: standalone XHTML/HTML helper used by unit tests.
-  - `encode_text(text) -> bytes`: maps `shift_jis`/`sjis`/`cp932` to `cp932` with `errors="replace"`.
+# 🔌 Plugin Meta (📄)
+name="Aozora Bunko Output" | file_type="aozora"(¬conflict:txt) | commit_name="aozora_output" | min_calibre=(5,0,0) | verified=Calibre9.19.0/Py3.14
+🏷⇒import-as:`calibre_plugins.aozora_output`
 
-## Conversion Rules
-- Ruby: smart `｜` insertion when `always_ruby_bar=True`, base has non-Kanji characters, or preceding character is Kanji. `<rp>` is ignored.
-- Headings: `h1` -> `［＃大見出し］`, `h2` -> `［＃中見出し］`, `h3..h6` -> `［＃小見出し］`.
-- Images: `<img>` / `<svg><image>` -> `［＃挿絵（basename）入る］` (or `［＃alt（basename）入る］`).
-- Blockquote: `［＃ここから２字下げ］` ... `［＃ここで字下げ終わり］`.
-- Bouten: class matching `bouten|sesame|em-dot|em-sesame|kenten` or `text-emphasis` inline style -> `［＃傍点］...［＃傍点終わり］`.
+# 🔤 Options (⚙)
+📝enc=`encoding:"utf-8"`∈{utf-8,utf-8-sig,cp932,shift_jis}
+↩nl=`newline:"system"`∈{system,crlf,lf}
+🏷hdr=`include_header:True`
+📰hd=`heading_notes:True`
+📃pb=`page_break:True`
+🖼img=`include_images:True`
+📏bar=`always_ruby_bar:False`
+💪bld=`bold_notes:False`
+✨btn=`bouten_notes:True`
 
-## Build & Verification
-- Build ZIP: `python build_plugin.py` -> `build/aozora_output.zip`
-- Unit tests: `python -m unittest discover -s tests -v`
-- Calibre load check: `calibre-debug -c "import sys; sys.path.insert(0, 'src'); from aozora_output import AozoraOutput; print(AozoraOutput(None).file_type)"`
+# 🔄 Engine (⚙)
+• `convert_oeb(oeb_book)→str`: [🏷hdr⇒title+creator+`---`] + spine-walk + (📃pb⇒`［＃改ページ］`)
+• `convert_html_string(html)→str`: standalone XHTML/HTML entry(for 🧪)
+• `encode_text(text)→bytes`: {shift_jis,sjis,cp932}→cp932(errors="replace"); else 📝enc(errors="replace")
+
+# 📐 Transform Rules
+💎ruby(`<ruby>/<rb>/<rt>/<rp>`): drop `<rp>`; insert `｜` iff (📏bar ∨ ¬kanji-only(base) ∨ ends-kanji(prev))⇒`[｜]base《rt》`
+📰head: `h1`→`［＃大見出し］` | `h2`→`［＃中見出し］` | `h3..h6`→`［＃小見出し］`
+🖼media: `<img>`/`<svg><image>`→`［＃{alt|挿絵}（basename）入る］`
+💬quote: `<blockquote>`→`［＃ここから２字下げ］...［＃ここで字下げ終わり］`
+✨em: class∈{bouten,sesame,em-dot,em-sesame,kenten} ∨ style∋`text-emphasis`⇒`［＃傍点］...［＃傍点終わり］`; 💪bld∧(`strong`|`b`)⇒`［＃太字］...［＃太字終わり］`
+➖hr: `<hr>`→`［＃区切り線］`
+
+# ✅ Verify
+🛠=`python build_plugin.py`→🗜
+🧪=`python -m unittest discover -s tests -v`
+🔎=`calibre-debug -c "import sys; sys.path.insert(0, 'src'); from aozora_output import AozoraOutput; print(AozoraOutput(None).file_type)"`
