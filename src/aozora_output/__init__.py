@@ -81,6 +81,7 @@ class AozoraOutput(OutputFormatPlugin):
         from calibre_plugins.aozora_output.converter import (
             AozoraConverter,
             AozoraOptions,
+            build_txt_filename,
         )
 
         options = AozoraOptions(
@@ -103,11 +104,12 @@ class AozoraOutput(OutputFormatPlugin):
         converter = AozoraConverter(options)
         package = converter.convert_oeb_package(oeb_book)
 
+        fallback_stem = "book"
         if isinstance(output_path, (str, os.PathLike)):
             stem = os.path.splitext(os.path.basename(os.fspath(output_path)))[0]
-            txt_filename = f"{stem}.txt" if stem else "book.txt"
-        else:
-            txt_filename = "book.txt"
+            if stem:
+                fallback_stem = stem
+        txt_filename = build_txt_filename(oeb_book, fallback_stem=fallback_stem)
 
         converter.write_aozora_archive(package, output_path, txt_filename=txt_filename)
         log.info(

@@ -130,13 +130,83 @@ def _has_bouten_class(elem: object) -> bool:
     return False
 
 
-def _sanitize_image_stem(href: str) -> str:
-    """Extract a safe filename stem from an image href."""
-    clean = unquote(href.split("#", 1)[0].split("?", 1)[0])
-    base = posixpath.basename(clean.replace("\\", "/"))
-    stem, _ = os.path.splitext(base)
-    stem = re.sub(r"[^A-Za-z0-9._-]", "_", stem).strip("._")
-    return stem or "image"
+def _sanitize_filename_part(text: str) -> str:
+    """Sanitize a metadata string for safe use in Windows/ZIP filenames while keeping Japanese."""
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", text.strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    return cleaned
+
+
+def _format_series_index(val: object) -> str:
+    """Format Calibre series_index (e.g. 1.0 -> '1', 1.5 -> '1.5')."""
+    if val is None:
+        return ""
+    s = str(val).strip()
+    if not s:
+        return ""
+    try:
+        f = float(s)
+        if f.is_integer():
+            return str(int(f))
+        return f"{f:g}"
+    except ValueError:
+        return _sanitize_filename_part(s)
+
+
+def extract_book_meta(oeb_book: Optional[object]) -> Tuple[str, str, str]:
+    """Extract sanitized (title, volume, author) from an OEBBook's metadata."""
+    if oeb_book is None:
+        return ("", "", "")
+    metadata = getattr(oeb_book, "metadata", None)
+    if metadata is None:
+        return ("", "", "")
+
+    title = ""
+    titles = getattr(metadata, "title", None)
+    if titles:
+        title = _sanitize_filename_part(str(titles[0]))
+
+    author = ""
+    creators = getattr(metadata, "creator", None)
+    if creators:
+        names = [_sanitize_filename_part(str(c)) for c in creators if str(c).strip()]
+        names = [n for n in names if n]
+        if names:
+            author = "・".join(names)
+
+    volume = ""
+    series_indices = getattr(metadata, "series_index", None)
+    if series_indices:
+        first = series_indices[0] if isinstance(series_indices, (list, tuple)) else series_indices
+        volume = _format_series_index(first)
+    if not volume:
+        metas = getattr(metadata, "meta", None) or []
+        for m in metas:
+            m_name = getattr(m, "name", None) or (m.get("name") if hasattr(m, "get") else None)
+            if m_name == "calibre:series_index":
+                m_val = getattr(m, "value", None) or (m.get("content") if hasattr(m, "get") else None) or str(m)
+                volume = _format_series_index(m_val)
+                if volume:
+                    break
+
+    return (title, volume, author)
+
+
+def build_txt_filename(oeb_book: Optional[object], fallback_stem: str = "book") -> str:
+    """Build `<title>_<volume>_<author>.txt` omitting empty parts."""
+    title, volume, author = extract_book_meta(oeb_book)
+    parts = [p for p in (title, volume, author) if p]
+    if parts:
+        return "_".join(parts) + ".txt"
+    safe_fallback = _sanitize_filename_part(fallback_stem) or "book"
+    return f"{safe_fallback}.txt"
+
+
+def build_image_prefix(oeb_book: Optional[object]) -> str:
+    """Build `<title>_<volume>` prefix for image filenames, omitting empty parts."""
+    title, volume, _ = extract_book_meta(oeb_book)
+    parts = [p for p in (title, volume) if p]
+    return "_".join(parts) if parts else "image"
 
 
 def _to_jpeg_bytes(data: bytes, media_type: str = "") -> bytes:
@@ -164,14 +234,14 @@ def _to_jpeg_bytes(data: bytes, media_type: str = "") -> bytes:
 
 
 class _ImageRegistry:
-    """Maps OEB image hrefs to unique archive paths under image/*.jpeg."""
+    """Maps OEB image hrefs to sequential image/<title>_<volume>_<zero-filled>.jpeg paths."""
 
     def __init__(self, oeb_book: Optional[object] = None) -> None:
+        self._prefix = build_image_prefix(oeb_book)
         self._href_to_item: Dict[str, object] = {}
         self._basename_to_item: Dict[str, object] = {}
-        self._resolved_to_relpath: Dict[str, str] = {}
-        self._used_relpaths: set[str] = set()
-        self.images: Dict[str, bytes] = {}
+        self._resolved_to_token: Dict[str, str] = {}
+        self._ordered_entries: List[Tuple[str, Optional[bytes]]] = []  # (token, jpeg_bytes)
 
         if oeb_book is not None:
             manifest = getattr(oeb_book, "manifest", None)
@@ -185,7 +255,7 @@ class _ImageRegistry:
                     self._basename_to_item.setdefault(posixpath.basename(norm), item)
 
     def register(self, src: str, base_href: str = "") -> str:
-        """Register an image reference and return its archive path `image/<name>.jpeg`."""
+        """Register an image reference and return a temporary placeholder token."""
         clean_src = unquote(src.split("#", 1)[0].split("?", 1)[0]).replace("\\", "/")
         if base_href:
             base_dir = posixpath.dirname(unquote(base_href).replace("\\", "/"))
@@ -193,27 +263,38 @@ class _ImageRegistry:
         else:
             resolved = posixpath.normpath(clean_src)
 
-        if resolved in self._resolved_to_relpath:
-            return self._resolved_to_relpath[resolved]
+        if resolved in self._resolved_to_token:
+            return self._resolved_to_token[resolved]
 
-        stem = _sanitize_image_stem(resolved)
-        relpath = f"image/{stem}.jpeg"
-        idx = 2
-        while relpath in self._used_relpaths:
-            relpath = f"image/{stem}_{idx}.jpeg"
-            idx += 1
+        idx = len(self._ordered_entries) + 1
+        token = f"__AOZORA_IMG_{idx}__"
+        self._resolved_to_token[resolved] = token
 
-        self._used_relpaths.add(relpath)
-        self._resolved_to_relpath[resolved] = relpath
-
+        jpeg_bytes: Optional[bytes] = None
         item = self._href_to_item.get(resolved) or self._basename_to_item.get(posixpath.basename(resolved))
         if item is not None:
             raw = getattr(item, "data", None)
             if isinstance(raw, (bytes, bytearray)):
                 media_type = getattr(item, "media_type", "") or ""
-                self.images[relpath] = _to_jpeg_bytes(bytes(raw), media_type)
+                jpeg_bytes = _to_jpeg_bytes(bytes(raw), media_type)
 
-        return relpath
+        self._ordered_entries.append((token, jpeg_bytes))
+        return token
+
+    def finalize(self, text: str) -> Tuple[str, Dict[str, bytes]]:
+        """Replace placeholder tokens with final zero-filled `image/<prefix>_<num>.jpeg` paths."""
+        total = len(self._ordered_entries)
+        if total == 0:
+            return (text, {})
+        width = len(str(total))
+        images: Dict[str, bytes] = {}
+        final_text = text
+        for idx, (token, jpeg_bytes) in enumerate(self._ordered_entries, start=1):
+            relpath = f"image/{self._prefix}_{idx:0{width}d}.jpeg"
+            final_text = final_text.replace(token, relpath)
+            if jpeg_bytes is not None:
+                images[relpath] = jpeg_bytes
+        return (final_text, images)
 
 
 class AozoraConverter:
@@ -247,9 +328,10 @@ class AozoraConverter:
             parts.append(separator.join(chapter_texts))
 
         result = "\n\n".join(parts).strip() + "\n"
+        final_text, images = registry.finalize(result)
         return AozoraPackage(
-            text=self._apply_newlines(result),
-            images=registry.images,
+            text=self._apply_newlines(final_text),
+            images=images,
         )
 
     def convert_oeb(self, oeb_book: object) -> str:
@@ -262,7 +344,9 @@ class AozoraConverter:
             root = ET.fromstring(html_str)
         except ET.ParseError:
             root = ET.fromstring(f"<div>{html_str}</div>")
-        text = self.convert_element(root).strip()
+        reg = _ImageRegistry()
+        text = self.convert_element(root, image_registry=reg).strip()
+        text, _ = reg.finalize(text)
         if text:
             text += "\n"
         return self._apply_newlines(text)
